@@ -40,6 +40,33 @@ def test_campaign_flow():
         assert c.post('/api/admin/enforce',auth=AUTH,headers=H,json={'enabled':True}).status_code==409
         assert c.post('/api/admin/close',auth=AUTH,headers=H,json={}).status_code==200
 
+def test_add_participant_and_recover_links():
+    with TestClient(app.app) as c:
+        users=c.get('/api/admin/users',auth=AUTH).json()['users']
+        payload={'title':'Late participant','deadline':(datetime.now(timezone.utc)+timedelta(days=1)).isoformat(),'user_ids':[users[0]['id']]}
+        r=c.post('/api/admin/campaign',auth=AUTH,headers=H,json=payload); assert r.status_code==200,r.text
+        first=r.json()['links'][0]; h={'Authorization':'Bearer '+first['token'],**H}
+        assert c.get('/api/admin/links').status_code==401
+        assert c.get('/api/admin/links',auth=AUTH).json()['links']==[first]
+        assert c.post('/api/vote',headers=h,json={'sid':'s0','vote':'watching'}).status_code==200
+        assert c.post('/api/admin/participants',auth=AUTH,json={'uid':users[1]['id']}).status_code==403
+        r=c.post('/api/admin/participants',auth=AUTH,headers=H,json={'uid':users[1]['id']}); assert r.status_code==200,r.text
+        second=r.json()['link']; assert r.json()['assigned']==8
+        assert c.post('/api/admin/participants',auth=AUTH,headers=H,json={'uid':users[1]['id']}).status_code==409
+        assert next(s for s in c.get('/api/vote',headers=h).json()['shows'] if s['sid']=='s0')['vote']=='watching'
+        assert len(c.get('/api/vote',headers={'Authorization':'Bearer '+second['token']}).json()['shows'])==8
+        assert {x['token'] for x in c.get('/api/admin/links',auth=AUTH).json()['links']}=={first['token'],second['token']}
+        with app.db() as db:
+            db.execute('UPDATE participants SET link_nonce=NULL WHERE uid=? AND campaign=(SELECT id FROM campaigns WHERE closed=0)',(first['id'],))
+        assert next(x for x in c.get('/api/admin/links',auth=AUTH).json()['links'] if x['id']==first['id'])['token'] is None
+        assert c.get('/api/vote',headers=h).status_code==200
+        r=c.post('/api/admin/link',auth=AUTH,headers=H,json={'uid':first['id']}); assert r.status_code==200
+        assert c.get('/api/vote',headers=h).status_code==401
+        assert next(x for x in c.get('/api/admin/links',auth=AUTH).json()['links'] if x['id']==first['id'])['token']==r.json()['token']
+        assert c.get('/assets/icon.svg').status_code==200
+        assert c.get('/assets/icon.png').status_code==200
+        assert c.post('/api/admin/close',auth=AUTH,headers=H,json={}).status_code==200
+
 def test_policy_mock(monkeypatch):
     calls=[]
     def fake(path,**kw):

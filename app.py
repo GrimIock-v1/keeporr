@@ -1,4 +1,4 @@
-import os, sqlite3, secrets, hashlib, hmac, json, time, threading, csv, io, re
+import os, sqlite3, secrets, hashlib, hmac, json, time, threading, csv, io, re, base64
 from datetime import datetime, timezone
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
@@ -38,6 +38,27 @@ def init():
         CREATE TABLE IF NOT EXISTS ballots(campaign INTEGER NOT NULL, uid TEXT NOT NULL, sid TEXT NOT NULL, watched INTEGER, total INTEGER, started INTEGER, favorite INTEGER, vote TEXT, PRIMARY KEY(campaign,uid,sid), FOREIGN KEY(campaign,uid) REFERENCES participants(campaign,uid), FOREIGN KEY(campaign,sid) REFERENCES shows(campaign,sid));
         CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, campaign INTEGER, uid TEXT, action TEXT, at INTEGER, detail TEXT);
         ''')
+        if 'link_nonce' not in {r['name'] for r in c.execute('PRAGMA table_info(participants)')}:
+            c.execute('ALTER TABLE participants ADD COLUMN link_nonce TEXT')
+        c.execute('CREATE TABLE IF NOT EXISTS local_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        c.execute("INSERT OR IGNORE INTO local_settings VALUES ('link_secret',?)",(secrets.token_hex(32),))
+
+def link_token(c,cid,uid,nonce):
+    key=bytes.fromhex(c.execute("SELECT value FROM local_settings WHERE name='link_secret'").fetchone()['value'])
+    message=json.dumps([cid,uid,nonce],separators=(',',':')).encode()
+    return base64.urlsafe_b64encode(hmac.digest(key,message,'sha256')).decode().rstrip('=')
+
+def issue_link(c,cid,uid):
+    nonce=secrets.token_hex(32)
+    token=link_token(c,cid,uid,nonce)
+    c.execute('UPDATE participants SET token_hash=?,link_nonce=? WHERE campaign=? AND uid=?',(digest(token),nonce,cid,uid))
+    return token
+
+def insert_participant(c,cid,u):
+    uid=u['Id']
+    c.execute('INSERT INTO participants(campaign,uid,name,admin,token_hash) VALUES(?,?,?,?,?)',(cid,uid,u['Name'],int(bool((u.get('Policy') or {}).get('IsAdministrator'))),digest(secrets.token_urlsafe(32))))
+    return issue_link(c,cid,uid)
+
 def audit(c,cid,uid,action,detail=''):
     c.execute('INSERT INTO audit(campaign,uid,action,at,detail) VALUES(?,?,?,?,?)',(cid,uid,action,now(),detail))
 def config(name):
@@ -192,7 +213,7 @@ def vote_page(): return FileResponse(ROOT/'static'/'vote.html')
 def admin_page(): return FileResponse(ROOT/'static'/'admin.html')
 @app.get('/assets/{name}')
 def asset(name:str):
-    if name not in {'style.css','admin.js','vote.js'}: raise HTTPException(404)
+    if name not in {'style.css','admin.js','vote.js','icon.svg','icon.png'}: raise HTTPException(404)
     return FileResponse(ROOT/'static'/name)
 @app.get('/api/admin/users',dependencies=[Depends(admin)])
 def get_users():
@@ -215,8 +236,7 @@ def create_campaign(body:CampaignInput):
         with db() as c:
             cid=c.execute('INSERT INTO campaigns(title,deadline,created) VALUES(?,?,?)',(body.title,int(body.deadline.timestamp()),now())).lastrowid
             for u in selected:
-                token=secrets.token_urlsafe(32); uid=u['Id']
-                c.execute('INSERT INTO participants(campaign,uid,name,admin,token_hash) VALUES(?,?,?,?,?)',(cid,uid,u['Name'],int(bool((u.get('Policy') or {}).get('IsAdministrator'))),digest(token)))
+                uid=u['Id']; token=insert_participant(c,cid,u)
                 links.append({'id':uid,'name':u['Name'],'token':token})
             c.executemany('INSERT INTO shows VALUES(?,?,?,?,?,?,?,?)',[(cid,*s) for s in library.values()])
             c.executemany('INSERT INTO ballots(campaign,uid,sid,watched,total,started,favorite) VALUES(?,?,?,?,?,?,?)',[(cid,*b) for b in ballots])
@@ -239,13 +259,47 @@ def dashboard():
         s['decision']='Keep' if s['keep'] else 'Pending' if s['pending'] or not vs else 'Candidate' if s['delete']==len(vs) else 'Review'
     return {'campaign':dict(campaign),'participants':participants,'shows':shows,'audit':auditlog,'enforcement_available':ENFORCE,'demo':DEMO,'public_base_url':os.getenv('PUBLIC_BASE_URL','').rstrip('/')}
 class LinkInput(BaseModel): uid:str
+
+@app.get('/api/admin/links',dependencies=[Depends(admin)])
+def list_links():
+    with db() as c:
+        camp=c.execute('SELECT id FROM campaigns WHERE closed=0').fetchone()
+        if not camp: raise HTTPException(409,'No open campaign')
+        links=[]
+        for row in c.execute('SELECT uid,name,token_hash,link_nonce FROM participants WHERE campaign=? ORDER BY name',(camp['id'],)):
+            token=link_token(c,camp['id'],row['uid'],row['link_nonce']) if row['link_nonce'] else None
+            if token and not hmac.compare_digest(digest(token),row['token_hash']): token=None
+            links.append({'id':row['uid'],'name':row['name'],'token':token})
+    return {'links':links}
+
+@app.post('/api/admin/participants',dependencies=[Depends(admin),Depends(mutation)])
+def add_participant(body:LinkInput):
+    with LOCK:
+        with db() as c:
+            camp=c.execute('SELECT * FROM campaigns WHERE closed=0').fetchone()
+            if not camp: raise HTTPException(409,'No open campaign')
+            cid=camp['id']
+            if ENFORCE and camp['enforce'] and camp['deadline']<=now(): raise HTTPException(409,'Turn off access enforcement before adding a participant after the deadline')
+            if c.execute('SELECT 1 FROM participants WHERE campaign=? AND uid=?',(cid,body.uid)).fetchone(): raise HTTPException(409,'User already participates')
+            existing={r['sid'] for r in c.execute('SELECT sid FROM shows WHERE campaign=?',(cid,))}
+        user=next((u for u in active_users() if u['Id']==body.uid),None)
+        if user is None: raise HTTPException(404,'Active Jellyfin user not found')
+        lib,ballots=snapshot([user])
+        scoped=[b for b in ballots if b[1] in existing]
+        if not scoped: raise HTTPException(400,'This user has no visible series in the campaign snapshot')
+        with db() as c:
+            token=insert_participant(c,cid,user)
+            c.executemany('INSERT INTO ballots(campaign,uid,sid,watched,total,started,favorite) VALUES(?,?,?,?,?,?,?)',[(cid,*b) for b in scoped])
+            audit(c,cid,body.uid,'participant_added',f'{len(scoped)} assigned series; {len(set(lib)-existing)} outside original snapshot')
+        return {'link':{'id':body.uid,'name':user['Name'],'token':token},'assigned':len(scoped),'outside_snapshot':len(set(lib)-existing)}
+
 @app.post('/api/admin/link',dependencies=[Depends(admin),Depends(mutation)])
 def rotate_link(body:LinkInput):
-    token=secrets.token_urlsafe(32)
     with LOCK, db() as c:
         camp=c.execute('SELECT id FROM campaigns WHERE closed=0').fetchone()
         if not camp: raise HTTPException(409,'No open campaign')
-        if not c.execute('UPDATE participants SET token_hash=? WHERE campaign=? AND uid=?',(digest(token),camp['id'],body.uid)).rowcount: raise HTTPException(404,'User not in campaign')
+        if not c.execute('SELECT 1 FROM participants WHERE campaign=? AND uid=?',(camp['id'],body.uid)).fetchone(): raise HTTPException(404,'User not in campaign')
+        token=issue_link(c,camp['id'],body.uid)
         audit(c,camp['id'],body.uid,'link_replaced')
     return {'token':token}
 class EnforcementInput(BaseModel): enabled:bool

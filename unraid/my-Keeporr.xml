@@ -3,6 +3,7 @@
   <Name>Keeporr</Name>
   <Repository>ghcr.io/grimiock-v1/keeporr:latest</Repository>
   <Registry>https://github.com/GrimIock-v1/keeporr/pkgs/container/keeporr</Registry>
+  <Icon>https://raw.githubusercontent.com/GrimIock-v1/keeporr/main/static/icon.png</Icon>
   <Network>bridge</Network>
   <MyIP/>
   <Shell>sh</Shell>
