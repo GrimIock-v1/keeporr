@@ -3,7 +3,33 @@ const app=document.querySelector('#app'),err=document.querySelector('#error'),li
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}function add(p,...n){p.append(...n);return p;}function btn(text,fn,cls=''){const b=el('button',text,cls);b.type='button';b.onclick=fn;return b;}function panel(...n){return add(el('section',undefined,'panel'),...n);}function error(e){err.hidden=false;err.className='error';err.textContent=e.message||String(e);}function fmt(n){return n==null?'Unknown':n>=1e12?(n/1e12).toFixed(2)+' TB':(n/1e9).toFixed(1)+' GB';}function date(n){return new Date(n*1000).toLocaleString();}
 async function api(path,body){const r=await fetch('/api/admin/'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Keeporr':'1'},...(body===undefined?{}:{body:JSON.stringify(body)})});const j=await r.json();if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:'Request failed');return j;}
 async function action(fn){if(busy)return;busy=true;err.hidden=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);try{await fn();}catch(e){error(e);}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);}}
-function showLinks(items){links.hidden=false;links.replaceChildren(el('h2','Personal voting links'),el('p','Copy each link and send it privately to the named user. These are bearer credentials. Reissuing a link invalidates the previous one.','muted'));for(const x of items){const url=(data.public_base_url||location.origin)+'/vote#'+x.token;const input=el('input');input.readOnly=true;input.value=url;input.className='grow';const b=btn('Copy',async()=>{try{await navigator.clipboard.writeText(url);b.textContent='Copied';}catch{input.select();}});add(links,add(el('div',undefined,'list-item'),el('strong',x.name),add(el('div',undefined,'row'),input,b)));}add(links,btn('Hide links',()=>{links.replaceChildren();links.hidden=true;}));}
+// Clipboard API is restricted on plain HTTP LAN addresses. Try the legacy
+// selection-based copy path, and offer explicit manual instructions if blocked.
+async function copyLink(input,button,status){
+  status.textContent='';button.textContent='Copy';
+  const value=input.value;
+  if(window.isSecureContext&&navigator.clipboard?.writeText){
+    try{await navigator.clipboard.writeText(value);button.textContent='Copied';status.textContent='Link copied.';return;}catch{}
+  }
+  input.focus();input.select();input.setSelectionRange(0,value.length);
+  let copied=false;
+  try{copied=typeof document.execCommand==='function'&&document.execCommand('copy');}catch{}
+  if(copied){button.textContent='Copied';status.textContent='Link copied.';}
+  else{button.textContent='Copy';status.textContent='Link selected. Press Ctrl+C or Cmd+C, or use Copy from the selection menu.';}
+}
+function showLinks(items){
+  links.hidden=false;
+  links.replaceChildren(el('h2','Personal voting links'),el('p','Copy each link and send it privately to the named user. These are bearer credentials. Reissuing a link invalidates the previous one.','muted'));
+  for(const x of items){
+    const url=(data.public_base_url||location.origin)+'/vote#'+x.token;
+    const input=el('input');input.readOnly=true;input.value=url;input.className='grow link-input';input.setAttribute('aria-label','Personal voting link for '+x.name);
+    const status=el('p','','small muted copy-status');status.setAttribute('role','status');
+    const b=btn('Copy',()=>copyLink(input,b,status),'copy-button');
+    input.addEventListener('click',()=>input.select());
+    add(links,add(el('div',undefined,'list-item'),el('strong',x.name),add(el('div',undefined,'row link-row'),input,b),status));
+  }
+  add(links,btn('Hide links',()=>{links.replaceChildren();links.hidden=true;}));
+}
 async function load(){data=await api('dashboard');render();if(!data.campaign||data.campaign.closed)await setup();}
 async function setup(){const u=await api('users');const p=panel(el('h2','Start a library review'),el('p','Choose who must participate. A read-only snapshot of their visible TV series and episode progress will be created.','muted'));const title=el('input');title.value='The Great Jellyfin Cleanup';title.maxLength=100;const deadline=el('input');deadline.type='datetime-local';const tomorrow=new Date(Date.now()+7*86400000);deadline.value=new Date(tomorrow.getTime()-tomorrow.getTimezoneOffset()*60000).toISOString().slice(0,16);add(p,add(el('div',undefined,'fields'),add(el('label','Campaign name'),el('br'),title),add(el('label','Deadline (your browser time zone)'),el('br'),deadline)));const boxes=u.users.map(x=>{const c=el('input');c.type='checkbox';c.checked=true;c.value=x.id;add(p,add(el('label',undefined,'row list-item'),c,el('span',x.name+(x.admin?' · Administrator (never suspended)':''))));return c;});const status=el('p','','muted');add(p,btn('Create campaign',()=>action(async()=>{const user_ids=boxes.filter(b=>b.checked).map(b=>b.value);if(!user_ids.length||!deadline.value)throw Error('Select participants and a deadline');if(user_ids.length<boxes.length&&!confirm('Excluded users will not vote. Their preferences will not be included. Continue?'))return;status.textContent='Reading library and watch history. Large libraries may take several minutes; leave this page open.';try{const r=await api('campaign',{title:title.value,deadline:new Date(deadline.value).toISOString(),user_ids});showLinks(r.links);await load();}finally{status.textContent='';}}),'primary'),status);add(app,p);}
 function render(){app.replaceChildren();if(data.demo)add(app,el('p','DEMO MODE · Example library and users; no server writes.','notice'));const c=data.campaign;if(!c){add(app,el('h1','Library management'));return;}add(app,el('h1',c.title),el('p',`${c.closed?'Closed':'Open'} · Deadline ${date(c.deadline)}`,'muted'));const ss=data.shows,ps=data.participants;const total=ss.reduce((n,s)=>n+(s.size||0),0), ready=ss.filter(s=>s.decision==='Candidate'), savings=ready.reduce((n,s)=>n+(s.size||0),0);const stats=el('div',undefined,'stats');for(const [name,value] of [['Submitted',`${ps.filter(p=>p.submitted).length} / ${ps.length}`],['Matched storage',fmt(total)],['Candidate storage',fmt(savings)],['Deletion candidates',String(ready.length)]])add(stats,panel(el('small',name),el('div',value,'metric')));add(app,stats,el('p',`${ss.filter(s=>s.size==null).length} series have unknown storage. Candidates reflect this snapshot and selected voters only, not a guarantee of safe deletion or freed disk space. Verify current playback and any excluded users before removing files.`,'notice'));
