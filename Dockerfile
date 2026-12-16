@@ -7,4 +7,4 @@ COPY app.py .
 COPY static ./static
 USER keeporr
 EXPOSE 8098
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8098", "--workers", "1", "--no-access-log"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8098", "--workers", "1", "--no-access-log", "--no-proxy-headers"]

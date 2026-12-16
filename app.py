@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from contextlib import contextmanager, asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+import ipaddress, logging
 import requests
 from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import FileResponse, Response, JSONResponse
@@ -16,8 +17,121 @@ DEMO=os.getenv('DEMO_MODE','false').lower()=='true'
 ENFORCE=os.getenv('ALLOW_ACCOUNT_SUSPENSION','false').lower()=='true' and not DEMO
 PASSWORD=os.getenv('ADMIN_PASSWORD','')
 LOCK=threading.RLock()
+SECURITY_LOG=logging.getLogger('uvicorn.error')
+MAX_BODY=1024*1024
+RATE_LOCK=threading.Lock()
+RATE_BUCKETS={}
+RATE_WINDOW=-1
+POSTER_SLOTS=threading.BoundedSemaphore(8)
 OPTIONS={'finished_delete': 'Finished, OK to delete','finished_keep':'Finished, keep it','recommend':'Recommend others watch it','watching':"I'm still watching",'planned':'I want to watch it','terrible':"It's terrible, delete it",'uninterested':'Not interested, OK to delete'}
 DELETE={'finished_delete','terrible','uninterested'}
+
+def hostname(value):
+    try:
+        if not value or any(x in value for x in ('/', '\\', '@', ' ', '\t', ',')): return ''
+        u=urlsplit('//'+value)
+        _=u.port
+        return (u.hostname or '').lower().rstrip('.')
+    except ValueError: return ''
+
+def admin_origin_allowed(req):
+    # Do not trust forwarded host or client-IP headers as evidence of LAN access.
+    if any(h in req.headers for h in ('cf-ray','cf-connecting-ip','cf-access-jwt-assertion')): return False
+    host=hostname(req.headers.get('host',''))
+    if not host: return False
+    try: public=(urlsplit(os.getenv('PUBLIC_BASE_URL','')).hostname or '').lower().rstrip('.')
+    except ValueError: return False
+    if public and host==public: return False
+    configured={hostname(x.strip()) for x in os.getenv('ADMIN_ALLOWED_HOSTS','').split(',') if x.strip()}
+    if configured: return host in configured
+    if host=='localhost': return True
+    try:
+        ip=ipaddress.ip_address(host)
+        return ip.is_loopback or any(ip.version==net.version and ip in net for net in (
+            ipaddress.ip_network('10.0.0.0/8'),ipaddress.ip_network('172.16.0.0/12'),
+            ipaddress.ip_network('192.168.0.0/16'),ipaddress.ip_network('fc00::/7')))
+    except ValueError: return False
+
+def rate_allowed(key,limit,increment=True):
+    # Fixed windows, bounded memory, monotonic clock. One worker per container.
+    global RATE_WINDOW
+    with RATE_LOCK:
+        window=int(time.monotonic()//60)
+        if window!=RATE_WINDOW: RATE_BUCKETS.clear(); RATE_WINDOW=window
+        count=RATE_BUCKETS.get(key,0)
+        if count>=limit: return False
+        if increment:
+            if key not in RATE_BUCKETS and len(RATE_BUCKETS)>=4096: return False
+            RATE_BUCKETS[key]=count+1
+        return True
+
+def security_event(kind,peer):
+    # Only a validated socket peer, never URLs, credentials or request bodies.
+    try: peer=str(ipaddress.ip_address(peer))
+    except ValueError: peer='unknown'
+    SECURITY_LOG.warning('Keeporr security: %s peer=%s',kind,peer)
+
+class PublicGuard:
+    def __init__(self,app): self.app=app
+    async def __call__(self,scope,receive,send):
+        if scope['type']!='http': return await self.app(scope,receive,send)
+        req=Request(scope,receive=receive)
+        path=scope['path']; method=scope['method']
+        peer=(scope.get('client') or ('unknown',0))[0]
+        is_admin=path=='/admin' or path.startswith('/admin/') or path=='/api/admin' or path.startswith('/api/admin/')
+        public_api=path.startswith('/api/') and not is_admin
+        async def reject(status,detail):
+            await JSONResponse({'detail':detail},status_code=status,headers={'Retry-After':'60'} if status==429 else None)(scope,receive,send)
+        if is_admin:
+            if not admin_origin_allowed(req):
+                security_event('admin_origin_blocked',peer)
+                return await reject(403,'Admin access is restricted to the local network')
+            if not rate_allowed(('admin-failed-global',),60,False) or not rate_allowed(('admin-failed',peer),10,False):
+                return await reject(429,'Too many failed login attempts. Try again shortly.')
+        if public_api:
+            # The tunnel can share a socket peer across users. Never trust a supplied CF IP.
+            if not rate_allowed(('public-global',),2400) or not rate_allowed(('public-peer',peer),1800):
+                return await reject(429,'Too many requests. Try again shortly.')
+            auth=req.headers.get('authorization','')
+            if len(auth)>160: return await reject(401,'Invalid review link')
+            if auth.startswith('Bearer '):
+                bucket='poster' if path.startswith('/api/poster/') else 'vote'
+                if not rate_allowed((bucket,digest(auth)),240):
+                    return await reject(429,'Too many requests. Try again shortly.')
+        if method in ('POST','PUT','PATCH','DELETE'):
+            lengths=req.headers.getlist('content-length')
+            if lengths:
+                try:
+                    if len(lengths)!=1 or int(lengths[0])<0: raise ValueError()
+                    if int(lengths[0])>MAX_BODY: return await reject(413,'Request too large')
+                except ValueError: return await reject(400,'Invalid content length')
+            buf=bytearray()
+            while True:
+                msg=await receive()
+                if msg['type']=='http.disconnect': return
+                if msg['type']!='http.request': continue
+                body=msg.get('body',b'')
+                if len(buf)+len(body)>MAX_BODY: return await reject(413,'Request too large')
+                buf.extend(body)
+                if not msg.get('more_body'): break
+            sent=False
+            original_receive=receive
+            async def replay():
+                nonlocal sent
+                if not sent:
+                    sent=True
+                    return {'type':'http.request','body':bytes(buf),'more_body':False}
+                return await original_receive()
+            receive=replay
+        async def inspect_response(msg):
+            if msg['type']=='http.response.start' and msg['status']==401:
+                if is_admin:
+                    rate_allowed(('admin-failed',peer),10)
+                    rate_allowed(('admin-failed-global',),60)
+                    security_event('admin_auth_failed',peer)
+                # Do not log every bad public token, avoiding a log-flood attack.
+            await send(msg)
+        await self.app(scope,receive,inspect_response)
 
 def now(): return int(time.time())
 def digest(t): return hashlib.sha256(t.encode()).hexdigest()
@@ -40,6 +154,8 @@ def init():
         ''')
         if 'link_nonce' not in {r['name'] for r in c.execute('PRAGMA table_info(participants)')}:
             c.execute('ALTER TABLE participants ADD COLUMN link_nonce TEXT')
+        if 'link_revoked' not in {r['name'] for r in c.execute('PRAGMA table_info(participants)')}:
+            c.execute('ALTER TABLE participants ADD COLUMN link_revoked INTEGER NOT NULL DEFAULT 0')
         c.execute('CREATE TABLE IF NOT EXISTS local_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
         c.execute("INSERT OR IGNORE INTO local_settings VALUES ('link_secret',?)",(secrets.token_hex(32),))
 
@@ -51,7 +167,7 @@ def link_token(c,cid,uid,nonce):
 def issue_link(c,cid,uid):
     nonce=secrets.token_hex(32)
     token=link_token(c,cid,uid,nonce)
-    c.execute('UPDATE participants SET token_hash=?,link_nonce=? WHERE campaign=? AND uid=?',(digest(token),nonce,cid,uid))
+    c.execute('UPDATE participants SET token_hash=?,link_nonce=?,link_revoked=0 WHERE campaign=? AND uid=?',(digest(token),nonce,cid,uid))
     return token
 
 def insert_participant(c,cid,u):
@@ -71,8 +187,9 @@ def upstream(service,path,params=None,method='GET',payload=None,raw=False):
     if urlsplit(base).scheme not in ('http','https'): raise HTTPException(503,'Invalid upstream URL')
     headers={'Authorization':f'MediaBrowser Client="Keeporr", Device="Server", DeviceId="keeporr", Version="1.0.0", Token="{key}"'} if service=='JELLYFIN' else {'X-Api-Key':key}
     try:
-        r=requests.request(method,base+path,headers=headers,params=params,json=payload,timeout=(5,45),allow_redirects=False)
-        if not 200<=r.status_code<300: raise HTTPException(502,f'{service} returned HTTP {r.status_code} for {path.split("/")[1]}')
+        r=requests.request(method,base+path,headers=headers,params=params,json=payload,timeout=(5,45),allow_redirects=False,stream=raw)
+        if not 200<=r.status_code<300:
+            r.close(); raise HTTPException(502,f'{service} returned HTTP {r.status_code} for {path.split("/")[1]}')
         if raw: return r
         return r.json() if r.content else None
     except requests.RequestException: raise HTTPException(502,f'Unable to contact {service}; check network and configuration')
@@ -131,7 +248,8 @@ def snapshot(selected):
     return library,ballots
 
 basic=HTTPBasic(auto_error=False)
-def admin(credentials:HTTPBasicCredentials=Depends(basic)):
+def admin(req:Request,credentials:HTTPBasicCredentials=Depends(basic)):
+    if not admin_origin_allowed(req): raise HTTPException(403,'Admin access is restricted to the local network')
     if len(PASSWORD)<16 or PASSWORD=='replace-with-a-long-random-password': raise HTTPException(503,'Set ADMIN_PASSWORD to at least 16 characters and restart')
     if not credentials or not (hmac.compare_digest(credentials.username.encode(),b'admin') and hmac.compare_digest(credentials.password.encode(),PASSWORD.encode())):
         raise HTTPException(401,'Admin authentication required',headers={'WWW-Authenticate':'Basic realm="Keeporr"'})
@@ -143,8 +261,13 @@ def voter(req:Request):
     if len(token)>128 or not token: raise HTTPException(401,'Open your personalized review link')
     with db() as c:
         p=c.execute('SELECT p.*, c.title,c.deadline,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE token_hash=?',(digest(token),)).fetchone()
-        if not p: raise HTTPException(401,'Invalid or replaced review link')
+        if not p or p['closed'] or p['link_revoked']: raise HTTPException(401,'Invalid, revoked or closed review link')
         return dict(p)
+
+def current_ballot(c,p):
+    state=c.execute('SELECT p.submitted,p.token_hash,p.link_revoked,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.campaign=? AND p.uid=?',(p['campaign'],p['uid'])).fetchone()
+    if not state or state['closed'] or state['link_revoked'] or not hmac.compare_digest(state['token_hash'],p['token_hash']): raise HTTPException(401,'Invalid, revoked or closed review link')
+    return state
 
 def policy_write(uid,disable):
     u=jf('/Users/'+uid); policy=u.get('Policy')
@@ -169,7 +292,7 @@ def enforce_due():
     with LOCK:
         with db() as c:
             pending=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.suspended='owned' AND (p.submitted IS NOT NULL OR c.closed=1 OR c.enforce=0)").fetchall()
-            due=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE c.enforce=1 AND c.closed=0 AND c.deadline<=? AND p.submitted IS NULL AND p.admin=0 AND p.suspended=''",(now(),)).fetchall()
+            due=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE c.enforce=1 AND c.closed=0 AND c.deadline<=? AND p.submitted IS NULL AND p.admin=0 AND p.suspended='' AND p.link_revoked=0",(now(),)).fetchall()
         for p in pending:
             try: restore(p['campaign'],p['uid'])
             except Exception: pass # dashboard continues to show owned until retry succeeds
@@ -198,6 +321,7 @@ async def lifespan(app):
     yield
     stop.set()
 app=FastAPI(title='Keeporr',docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+app.add_middleware(PublicGuard)
 @app.middleware('http')
 async def headers(req,call_next):
     res=await call_next(req)
@@ -266,10 +390,12 @@ def list_links():
         camp=c.execute('SELECT id FROM campaigns WHERE closed=0').fetchone()
         if not camp: raise HTTPException(409,'No open campaign')
         links=[]
-        for row in c.execute('SELECT uid,name,token_hash,link_nonce FROM participants WHERE campaign=? ORDER BY name',(camp['id'],)):
+        for row in c.execute('SELECT uid,name,token_hash,link_nonce,link_revoked FROM participants WHERE campaign=? ORDER BY name',(camp['id'],)):
             token=link_token(c,camp['id'],row['uid'],row['link_nonce']) if row['link_nonce'] else None
             if token and not hmac.compare_digest(digest(token),row['token_hash']): token=None
-            links.append({'id':row['uid'],'name':row['name'],'token':token})
+            entry={'id':row['uid'],'name':row['name'],'token':token}
+            if row['link_revoked']: entry['revoked']=True
+            links.append(entry)
     return {'links':links}
 
 @app.post('/api/admin/participants',dependencies=[Depends(admin),Depends(mutation)])
@@ -302,6 +428,18 @@ def rotate_link(body:LinkInput):
         token=issue_link(c,camp['id'],body.uid)
         audit(c,camp['id'],body.uid,'link_replaced')
     return {'token':token}
+@app.post('/api/admin/revoke',dependencies=[Depends(admin),Depends(mutation)])
+def revoke_link(body:LinkInput):
+    with LOCK, db() as c:
+        camp=c.execute('SELECT id,enforce FROM campaigns WHERE closed=0').fetchone()
+        if not camp: raise HTTPException(409,'No open campaign')
+        p=c.execute('SELECT submitted,suspended,admin FROM participants WHERE campaign=? AND uid=?',(camp['id'],body.uid)).fetchone()
+        if not p: raise HTTPException(404,'User not in campaign')
+        if p['suspended'] or (ENFORCE and camp['enforce'] and not p['admin'] and not p['submitted']):
+            raise HTTPException(409,'Turn off enforcement and restore the account before revoking this link')
+        c.execute('UPDATE participants SET token_hash=?,link_nonce=NULL,link_revoked=1 WHERE campaign=? AND uid=?',(digest(secrets.token_urlsafe(32)),camp['id'],body.uid))
+        audit(c,camp['id'],body.uid,'link_revoked')
+    return {'ok':True}
 class EnforcementInput(BaseModel): enabled:bool
 @app.post('/api/admin/enforce',dependencies=[Depends(admin),Depends(mutation)])
 def set_enforce(body:EnforcementInput):
@@ -341,6 +479,7 @@ def export():
 @app.get('/api/vote')
 def get_ballot(p=Depends(voter)):
     with db() as c:
+        current_ballot(c,p)
         shows=[dict(r) for r in c.execute('''SELECT s.sid,s.title,s.year,s.overview,s.poster,s.size,b.watched,b.total,b.started,b.favorite,b.vote FROM ballots b JOIN shows s ON s.campaign=b.campaign AND s.sid=b.sid WHERE b.campaign=? AND b.uid=? ORDER BY s.size IS NULL,s.size DESC,s.title''',(p['campaign'],p['uid']))]
     return {'title':p['title'],'name':p['name'],'deadline':p['deadline'],'closed':bool(p['closed']),'submitted':p['submitted'],'suspended':p['suspended'],'shows':shows,'options':OPTIONS}
 class VoteInput(BaseModel): sid:str; vote:str
@@ -351,13 +490,13 @@ def editable(p):
 def cast(body:VoteInput,p=Depends(voter)):
     if body.vote not in OPTIONS: raise HTTPException(400,'Unknown vote')
     with LOCK, db() as c:
-        state=c.execute('SELECT p.submitted,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.campaign=? AND p.uid=?',(p['campaign'],p['uid'])).fetchone(); editable(state)
+        state=current_ballot(c,p); editable(state)
         if not c.execute('UPDATE ballots SET vote=? WHERE campaign=? AND uid=? AND sid=?',(body.vote,p['campaign'],p['uid'],body.sid)).rowcount: raise HTTPException(404,'Series not assigned to you')
     return {'ok':True}
 @app.post('/api/vote/bulk',dependencies=[Depends(mutation)])
 def bulk(body:BulkInput,p=Depends(voter)):
     with LOCK, db() as c:
-        state=c.execute('SELECT p.submitted,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.campaign=? AND p.uid=?',(p['campaign'],p['uid'])).fetchone(); editable(state)
+        state=current_ballot(c,p); editable(state)
         for sid in set(body.sids):
             if not c.execute("UPDATE ballots SET vote='uninterested' WHERE campaign=? AND uid=? AND sid=? AND vote IS NULL AND total>0 AND watched=0 AND started=0 AND favorite=0",(p['campaign'],p['uid'],sid)).rowcount: raise HTTPException(409,'Bulk vote only applies to unreviewed, unwatched, non-favorite series')
     return {'ok':True}
@@ -365,7 +504,7 @@ def bulk(body:BulkInput,p=Depends(voter)):
 def submit(p=Depends(voter)):
     with LOCK:
         with db() as c:
-            state=c.execute('SELECT p.submitted,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.campaign=? AND p.uid=?',(p['campaign'],p['uid'])).fetchone()
+            state=current_ballot(c,p)
             if not state['submitted']:
                 editable(state)
                 if c.execute('SELECT 1 FROM ballots WHERE campaign=? AND uid=? AND vote IS NULL',(p['campaign'],p['uid'])).fetchone(): raise HTTPException(409,'Please review every series first')
@@ -378,9 +517,18 @@ def submit(p=Depends(voter)):
 def poster(sid:str,p=Depends(voter)):
     if not re.fullmatch('[A-Za-z0-9-]{1,80}',sid): raise HTTPException(404)
     with db() as c:
+        current_ballot(c,p)
         if not c.execute('SELECT 1 FROM ballots WHERE campaign=? AND uid=? AND sid=?',(p['campaign'],p['uid'],sid)).fetchone(): raise HTTPException(404)
     if DEMO: raise HTTPException(404)
-    r=jf('/Items/'+sid+'/Images/Primary',params={'maxWidth':360,'quality':85},raw=True)
-    mime=r.headers.get('Content-Type','').split(';')[0]
-    if mime not in ('image/jpeg','image/png','image/webp','image/gif') or len(r.content)>5_000_000: raise HTTPException(502,'Unexpected poster response')
-    return Response(r.content,media_type=mime)
+    if not POSTER_SLOTS.acquire(blocking=False): raise HTTPException(429,'Poster server busy',headers={'Retry-After':'2'})
+    try:
+        with jf('/Items/'+sid+'/Images/Primary',params={'maxWidth':360,'quality':85},raw=True) as r:
+            mime=r.headers.get('Content-Type','').split(';')[0]
+            if mime not in ('image/jpeg','image/png','image/webp','image/gif'): raise HTTPException(502,'Unexpected poster response')
+            result=bytearray()
+            for chunk in r.iter_content(65536):
+                if len(result)+len(chunk)>5_000_000: raise HTTPException(502,'Poster exceeds size limit')
+                result.extend(chunk)
+            return Response(bytes(result),media_type=mime)
+    except requests.RequestException: raise HTTPException(502,'Unable to retrieve poster')
+    finally: POSTER_SLOTS.release()

@@ -24,5 +24,6 @@
   <Config Name="Sonarr API Key" Target="SONARR_API_KEY" Default="" Mode="" Description="Optional Sonarr API key. Leave URL and key both blank if not used." Type="Variable" Display="always" Required="false" Mask="true"></Config>
   <Config Name="Sonarr API Version" Target="SONARR_API_VERSION" Default="v3" Mode="" Description="v3 for Sonarr v3/v4." Type="Variable" Display="advanced" Required="true" Mask="false">v3</Config>
   <Config Name="Public Base URL" Target="PUBLIC_BASE_URL" Default="" Mode="" Description="Public HTTPS origin for personal voting links. Set up a reverse proxy first." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Admin Allowed Hosts" Target="ADMIN_ALLOWED_HOSTS" Default="" Mode="" Description="Optional comma-separated exact LAN hostnames or IPs. Empty allows private IPs and localhost. Public Base URL hostname and Cloudflare requests are always blocked for admin." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Allow Account Suspension" Target="ALLOW_ACCOUNT_SUSPENSION" Default="false" Mode="" Description="Experimental. Leave false until tested with a disposable Jellyfin account. Also requires per-campaign activation." Type="Variable" Display="advanced" Required="true" Mask="false">false</Config>
 </Container>

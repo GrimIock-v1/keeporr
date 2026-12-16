@@ -2,6 +2,8 @@ import os, tempfile
 from datetime import datetime, timedelta, timezone
 os.environ['DATA_DIR']=tempfile.mkdtemp()
 os.environ['DEMO_MODE']='true'
+os.environ['ADMIN_ALLOWED_HOSTS']='testserver'
+os.environ.pop('PUBLIC_BASE_URL',None)
 os.environ['ADMIN_PASSWORD']='test-long-admin-password'
 from fastapi.testclient import TestClient
 import app
@@ -66,6 +68,38 @@ def test_add_participant_and_recover_links():
         assert c.get('/assets/icon.svg').status_code==200
         assert c.get('/assets/icon.png').status_code==200
         assert c.post('/api/admin/close',auth=AUTH,headers=H,json={}).status_code==200
+
+def test_public_security(monkeypatch):
+    monkeypatch.setenv('PUBLIC_BASE_URL','https://vote.example.test')
+    app.RATE_BUCKETS.clear()
+    with TestClient(app.app) as c:
+        for path in ('/admin','/api/admin/dashboard','/api/admin/links'):
+            assert c.get(path,auth=AUTH,headers={'Host':'vote.example.test'}).status_code==403
+            assert c.get(path,auth=AUTH,headers={'CF-Ray':'test'}).status_code==403
+            assert c.get(path,auth=AUTH,headers={'Host':'public.example.test','X-Forwarded-Host':'testserver'}).status_code==403
+        assert c.get('/vote',headers={'Host':'vote.example.test'}).status_code==200
+        assert c.get('/admin',auth=AUTH).status_code==200
+        assert c.post('/api/vote',content=b'x'*(app.MAX_BODY+1)).status_code==413
+        assert c.post('/api/vote',content=iter([b'x'*600000,b'y'*600000])).status_code==413
+        users=c.get('/api/admin/users',auth=AUTH).json()['users']
+        payload={'title':'Security','deadline':(datetime.now(timezone.utc)+timedelta(days=1)).isoformat(),'user_ids':[users[0]['id']]}
+        r=c.post('/api/admin/campaign',auth=AUTH,headers=H,json=payload); assert r.status_code==200,r.text
+        link=r.json()['links'][0]; h={'Authorization':'Bearer '+link['token'],**H}
+        assert c.get('/api/vote',headers={**h,'Host':'vote.example.test'}).status_code==200
+        assert c.post('/api/vote',headers=h,json={'sid':'s0','vote':'watching'}).status_code==200
+        assert c.post('/api/admin/revoke',auth=AUTH,headers=H,json={'uid':link['id']}).status_code==200
+        assert c.get('/api/vote',headers=h).status_code==401
+        assert c.get('/api/admin/links',auth=AUTH).json()['links'][0]['revoked']
+        r=c.post('/api/admin/link',auth=AUTH,headers=H,json={'uid':link['id']}); assert r.status_code==200
+        new={'Authorization':'Bearer '+r.json()['token'],**H}
+        assert next(s for s in c.get('/api/vote',headers=new).json()['shows'] if s['sid']=='s0')['vote']=='watching'
+        assert c.post('/api/admin/close',auth=AUTH,headers=H,json={}).status_code==200
+        assert c.get('/api/vote',headers=new).status_code==401
+        assert c.get('/api/poster/s0',headers=new).status_code==401
+        app.RATE_BUCKETS.clear()
+        for _ in range(10): assert c.get('/admin',auth=('admin','wrong')).status_code==401
+        assert c.get('/admin',auth=AUTH).status_code==429
+    app.RATE_BUCKETS.clear()
 
 def test_policy_mock(monkeypatch):
     calls=[]
