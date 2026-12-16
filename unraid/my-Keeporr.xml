@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Container version="2">
+  <Name>Keeporr</Name>
+  <Repository>ghcr.io/grimiock-v1/keeporr:latest</Repository>
+  <Registry>https://github.com/GrimIock-v1/keeporr/pkgs/container/keeporr</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/GrimIock-v1/keeporr/issues</Support>
+  <Project>https://github.com/GrimIock-v1/keeporr</Project>
+  <Overview>One-time Jellyfin library review with personal voting links, Sonarr storage statistics and administrator-approved cleanup decisions. No media deletion. Demo mode and account suspension safety switches included. Create the appdata folder with UID 10001 ownership before starting.</Overview>
+  <Category>MediaApp:Tools</Category>
+  <WebUI>http://[IP]:[PORT:8098]/admin</WebUI>
+  <ExtraParams>--security-opt=no-new-privileges:true --cap-drop=ALL</ExtraParams>
+  <Config Name="WebUI Port" Target="8098" Default="8098" Mode="tcp" Description="Keeporr web interface." Type="Port" Display="always" Required="true" Mask="false">8098</Config>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/keeporr/data" Mode="rw" Description="Persistent votes and audit database. Directory must be writable by UID 10001." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/keeporr/data</Config>
+  <Config Name="Admin Password" Target="ADMIN_PASSWORD" Default="" Mode="" Description="Set a unique password of at least 16 characters. Username: admin." Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="Demo Mode" Target="DEMO_MODE" Default="true" Mode="" Description="Use true for a synthetic test library, false to connect to live servers. Use a fresh appdata directory when switching to live mode." Type="Variable" Display="always" Required="true" Mask="false">true</Config>
+  <Config Name="Jellyfin URL" Target="JELLYFIN_URL" Default="" Mode="" Description="Server base URL reachable from Docker, e.g. http://192.168.1.100:8096. Required outside demo mode." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Jellyfin API Key" Target="JELLYFIN_API_KEY" Default="" Mode="" Description="Create a Jellyfin API key in the server dashboard. Required outside demo mode." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Sonarr URL" Target="SONARR_URL" Default="" Mode="" Description="Optional server base URL, e.g. http://192.168.1.100:8989." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Sonarr API Key" Target="SONARR_API_KEY" Default="" Mode="" Description="Optional Sonarr API key. Leave URL and key both blank if not used." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Sonarr API Version" Target="SONARR_API_VERSION" Default="v3" Mode="" Description="v3 for Sonarr v3/v4." Type="Variable" Display="advanced" Required="true" Mask="false">v3</Config>
+  <Config Name="Public Base URL" Target="PUBLIC_BASE_URL" Default="" Mode="" Description="Public HTTPS origin for personal voting links. Set up a reverse proxy first." Type="Variable" Display="always" Required="false" Mask="false"></Config>
+  <Config Name="Allow Account Suspension" Target="ALLOW_ACCOUNT_SUSPENSION" Default="false" Mode="" Description="Experimental. Leave false until tested with a disposable Jellyfin account. Also requires per-campaign activation." Type="Variable" Display="advanced" Required="true" Mask="false">false</Config>
+</Container>

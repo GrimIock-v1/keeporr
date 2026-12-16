@@ -1,0 +1,16 @@
+services:
+  keeporr:
+    build: .
+    container_name: keeporr
+    restart: unless-stopped
+    ports:
+      - "8098:8098"
+    env_file: .env
+    volumes:
+      - keeporr-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  keeporr-data:
