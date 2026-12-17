@@ -160,6 +160,8 @@ def init():
             c.execute('ALTER TABLE participants ADD COLUMN link_nonce TEXT')
         if 'link_revoked' not in {r['name'] for r in c.execute('PRAGMA table_info(participants)')}:
             c.execute('ALTER TABLE participants ADD COLUMN link_revoked INTEGER NOT NULL DEFAULT 0')
+        if 'removed' not in {r['name'] for r in c.execute('PRAGMA table_info(participants)')}:
+            c.execute('ALTER TABLE participants ADD COLUMN removed INTEGER NOT NULL DEFAULT 0')
         c.execute('CREATE TABLE IF NOT EXISTS local_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
         c.execute("INSERT OR IGNORE INTO local_settings VALUES ('link_secret',?)",(secrets.token_hex(32),))
 
@@ -291,12 +293,12 @@ def voter(req:Request):
     if len(token)>128 or not token: raise HTTPException(401,'Open your personalized review link')
     with db() as c:
         p=c.execute('SELECT p.*, c.title,c.deadline,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE token_hash=?',(digest(token),)).fetchone()
-        if not p or p['closed'] or p['link_revoked']: raise HTTPException(401,'Invalid, revoked or closed review link')
+        if not p or p['closed'] or p['link_revoked'] or p['removed']: raise HTTPException(401,'Invalid, revoked or closed review link')
         return dict(p)
 
 def current_ballot(c,p):
-    state=c.execute('SELECT p.submitted,p.token_hash,p.link_revoked,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.campaign=? AND p.uid=?',(p['campaign'],p['uid'])).fetchone()
-    if not state or state['closed'] or state['link_revoked'] or not hmac.compare_digest(state['token_hash'],p['token_hash']): raise HTTPException(401,'Invalid, revoked or closed review link')
+    state=c.execute('SELECT p.submitted,p.token_hash,p.link_revoked,p.removed,c.closed FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.campaign=? AND p.uid=?',(p['campaign'],p['uid'])).fetchone()
+    if not state or state['closed'] or state['link_revoked'] or state['removed'] or not hmac.compare_digest(state['token_hash'],p['token_hash']): raise HTTPException(401,'Invalid, revoked or closed review link')
     return state
 
 def policy_write(uid,disable):
@@ -321,8 +323,8 @@ def enforce_due():
     if not ENFORCE: return
     with LOCK:
         with db() as c:
-            pending=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.suspended='owned' AND (p.submitted IS NOT NULL OR c.closed=1 OR c.enforce=0)").fetchall()
-            due=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE c.enforce=1 AND c.closed=0 AND c.deadline<=? AND p.submitted IS NULL AND p.admin=0 AND p.suspended='' AND p.link_revoked=0",(now(),)).fetchall()
+            pending=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE p.suspended='owned' AND (p.submitted IS NOT NULL OR c.closed=1 OR c.enforce=0 OR p.removed=1)").fetchall()
+            due=c.execute("SELECT p.* FROM participants p JOIN campaigns c ON c.id=p.campaign WHERE c.enforce=1 AND c.closed=0 AND c.deadline<=? AND p.submitted IS NULL AND p.admin=0 AND p.suspended='' AND p.link_revoked=0 AND p.removed=0",(now(),)).fetchall()
         for p in pending:
             try: restore(p['campaign'],p['uid'])
             except Exception: pass # dashboard continues to show owned until retry succeeds
@@ -432,16 +434,17 @@ def dashboard():
     with db() as c:
         campaign=c.execute('SELECT * FROM campaigns ORDER BY id DESC LIMIT 1').fetchone()
         if not campaign: return {'campaign':None,'enforcement_available':ENFORCE,'demo':DEMO,'public_base_url':os.getenv('PUBLIC_BASE_URL','').rstrip('/')}
-        cid=campaign['id']; participants=[dict(r) for r in c.execute('''SELECT p.uid,p.name,p.admin,p.submitted,p.suspended,COUNT(b.sid) total,COUNT(b.vote) voted FROM participants p LEFT JOIN ballots b ON p.campaign=b.campaign AND p.uid=b.uid WHERE p.campaign=? GROUP BY p.uid ORDER BY p.name''',(cid,))]
+        cid=campaign['id']; participants=[dict(r) for r in c.execute('''SELECT p.uid,p.name,p.admin,p.submitted,p.suspended,COUNT(b.sid) total,COUNT(b.vote) voted FROM participants p LEFT JOIN ballots b ON p.campaign=b.campaign AND p.uid=b.uid WHERE p.campaign=? AND p.removed=0 GROUP BY p.uid ORDER BY p.name''',(cid,))]
+        removed=[dict(r) for r in c.execute('''SELECT p.uid,p.name,p.admin,p.submitted,p.suspended,COUNT(b.sid) total,COUNT(b.vote) voted FROM participants p LEFT JOIN ballots b ON p.campaign=b.campaign AND p.uid=b.uid WHERE p.campaign=? AND p.removed=1 GROUP BY p.uid ORDER BY p.name''',(cid,))]
         shows=[dict(r) for r in c.execute('SELECT sid,title,year,size,sonarr_id FROM shows WHERE campaign=? ORDER BY size IS NULL,size DESC,title',(cid,))]
-        allvotes=c.execute('SELECT b.sid,b.uid,b.vote,b.watched,b.total,b.started,p.name,p.submitted FROM ballots b JOIN participants p ON p.campaign=b.campaign AND p.uid=b.uid WHERE b.campaign=?',(cid,)).fetchall()
+        allvotes=c.execute('SELECT b.sid,b.uid,b.vote,b.watched,b.total,b.started,p.name,p.submitted FROM ballots b JOIN participants p ON p.campaign=b.campaign AND p.uid=b.uid WHERE b.campaign=? AND p.removed=0',(cid,)).fetchall()
         auditlog=[dict(r) for r in c.execute('SELECT action,uid,at,detail FROM audit WHERE campaign=? ORDER BY id DESC LIMIT 30',(cid,))]
     byshow={}
     for v in allvotes: byshow.setdefault(v['sid'],[]).append(dict(v))
     for s in shows:
         vs=byshow.get(s['sid'],[]); s['votes']=vs; s['delete']=sum(v['vote'] in DELETE for v in vs); s['keep']=sum(v['vote'] is not None and v['vote'] not in DELETE for v in vs); s['pending']=sum(v['vote'] is None or v['submitted'] is None for v in vs)
         s['decision']='Keep' if s['keep'] else 'Pending' if s['pending'] or not vs else 'Candidate' if s['delete']==len(vs) else 'Review'
-    return {'campaign':dict(campaign),'participants':participants,'shows':shows,'audit':auditlog,'enforcement_available':ENFORCE,'demo':DEMO,'public_base_url':os.getenv('PUBLIC_BASE_URL','').rstrip('/')}
+    return {'campaign':dict(campaign),'participants':participants,'removed_participants':removed,'shows':shows,'audit':auditlog,'enforcement_available':ENFORCE,'demo':DEMO,'public_base_url':os.getenv('PUBLIC_BASE_URL','').rstrip('/')}
 class LinkInput(BaseModel): uid:str
 
 @app.get('/api/admin/links',dependencies=[Depends(admin)])
@@ -450,7 +453,7 @@ def list_links():
         camp=c.execute('SELECT id FROM campaigns WHERE closed=0').fetchone()
         if not camp: raise HTTPException(409,'No open campaign')
         links=[]
-        for row in c.execute('SELECT uid,name,token_hash,link_nonce,link_revoked FROM participants WHERE campaign=? ORDER BY name',(camp['id'],)):
+        for row in c.execute('SELECT uid,name,token_hash,link_nonce,link_revoked FROM participants WHERE campaign=? AND removed=0 ORDER BY name',(camp['id'],)):
             token=link_token(c,camp['id'],row['uid'],row['link_nonce']) if row['link_nonce'] else None
             if token and not hmac.compare_digest(digest(token),row['token_hash']): token=None
             entry={'id':row['uid'],'name':row['name'],'token':token}
@@ -466,7 +469,8 @@ def add_participant(body:LinkInput):
             if not camp: raise HTTPException(409,'No open campaign')
             cid=camp['id']
             if ENFORCE and camp['enforce'] and camp['deadline']<=now(): raise HTTPException(409,'Turn off access enforcement before adding a participant after the deadline')
-            if c.execute('SELECT 1 FROM participants WHERE campaign=? AND uid=?',(cid,body.uid)).fetchone(): raise HTTPException(409,'User already participates')
+            previous=c.execute('SELECT removed FROM participants WHERE campaign=? AND uid=?',(cid,body.uid)).fetchone()
+            if previous: raise HTTPException(409,'Restore this removed participant instead' if previous['removed'] else 'User already participates')
             existing={r['sid'] for r in c.execute('SELECT sid FROM shows WHERE campaign=?',(cid,))}
         user=next((u for u in active_users() if u['Id']==body.uid),None)
         if user is None: raise HTTPException(404,'Active Jellyfin user not found')
@@ -479,12 +483,46 @@ def add_participant(body:LinkInput):
             audit(c,cid,body.uid,'participant_added',f'{len(scoped)} assigned series; {len(set(lib)-existing)} outside original snapshot')
         return {'link':{'id':body.uid,'name':user['Name'],'token':token},'assigned':len(scoped),'outside_snapshot':len(set(lib)-existing)}
 
+@app.post('/api/admin/participants/remove',dependencies=[Depends(admin),Depends(mutation)])
+def remove_participant(body:LinkInput):
+    with LOCK, db() as c:
+        camp=c.execute('SELECT id FROM campaigns WHERE closed=0').fetchone()
+        if not camp: raise HTTPException(409,'No open campaign')
+        cid=camp['id']
+        p=c.execute('SELECT removed,suspended FROM participants WHERE campaign=? AND uid=?',(cid,body.uid)).fetchone()
+        if not p or p['removed']: raise HTTPException(404,'Active participant not found')
+        if p['suspended']: raise HTTPException(409,'Restore and reconcile this Jellyfin account before removing the participant')
+        if c.execute('SELECT COUNT(*) FROM participants WHERE campaign=? AND removed=0',(cid,)).fetchone()[0]<=1:
+            raise HTTPException(409,'Keep at least one participant, or close the campaign')
+        c.execute('UPDATE participants SET removed=1,link_revoked=1,link_nonce=NULL,token_hash=? WHERE campaign=? AND uid=?',(digest(secrets.token_urlsafe(32)),cid,body.uid))
+        audit(c,cid,body.uid,'participant_removed','Votes archived and excluded from results')
+    return {'ok':True}
+
+@app.post('/api/admin/participants/restore',dependencies=[Depends(admin),Depends(mutation)])
+def restore_participant(body:LinkInput):
+    with LOCK:
+        with db() as c:
+            camp=c.execute('SELECT * FROM campaigns WHERE closed=0').fetchone()
+            if not camp: raise HTTPException(409,'No open campaign')
+            cid=camp['id']
+            p=c.execute('SELECT * FROM participants WHERE campaign=? AND uid=? AND removed=1',(cid,body.uid)).fetchone()
+            if not p: raise HTTPException(404,'Removed participant not found')
+            if p['suspended']: raise HTTPException(409,'Resolve the Jellyfin account suspension before restoring')
+            if ENFORCE and camp['enforce'] and camp['deadline']<=now(): raise HTTPException(409,'Turn off access enforcement before restoring a participant after the deadline')
+        user=next((u for u in active_users() if u['Id']==body.uid),None)
+        if user is None: raise HTTPException(404,'Active Jellyfin user not found')
+        with db() as c:
+            c.execute('UPDATE participants SET removed=0,name=?,admin=? WHERE campaign=? AND uid=?',(user['Name'],int(bool((user.get('Policy') or {}).get('IsAdministrator'))),cid,body.uid))
+            token=issue_link(c,cid,body.uid)
+            audit(c,cid,body.uid,'participant_restored','Original votes restored; new voting link issued')
+        return {'link':{'id':body.uid,'name':user['Name'],'token':token}}
+
 @app.post('/api/admin/link',dependencies=[Depends(admin),Depends(mutation)])
 def rotate_link(body:LinkInput):
     with LOCK, db() as c:
         camp=c.execute('SELECT id FROM campaigns WHERE closed=0').fetchone()
         if not camp: raise HTTPException(409,'No open campaign')
-        if not c.execute('SELECT 1 FROM participants WHERE campaign=? AND uid=?',(camp['id'],body.uid)).fetchone(): raise HTTPException(404,'User not in campaign')
+        if not c.execute('SELECT 1 FROM participants WHERE campaign=? AND uid=? AND removed=0',(camp['id'],body.uid)).fetchone(): raise HTTPException(404,'User not in campaign')
         token=issue_link(c,camp['id'],body.uid)
         audit(c,camp['id'],body.uid,'link_replaced')
     return {'token':token}
@@ -493,7 +531,7 @@ def revoke_link(body:LinkInput):
     with LOCK, db() as c:
         camp=c.execute('SELECT id,enforce FROM campaigns WHERE closed=0').fetchone()
         if not camp: raise HTTPException(409,'No open campaign')
-        p=c.execute('SELECT submitted,suspended,admin FROM participants WHERE campaign=? AND uid=?',(camp['id'],body.uid)).fetchone()
+        p=c.execute('SELECT submitted,suspended,admin FROM participants WHERE campaign=? AND uid=? AND removed=0',(camp['id'],body.uid)).fetchone()
         if not p: raise HTTPException(404,'User not in campaign')
         if p['suspended'] or (ENFORCE and camp['enforce'] and not p['admin'] and not p['submitted']):
             raise HTTPException(409,'Turn off enforcement and restore the account before revoking this link')

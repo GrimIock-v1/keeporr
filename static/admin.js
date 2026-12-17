@@ -49,10 +49,10 @@ async function load(){
 async function participantPicker(host){
   if(host.querySelector('.participant-picker'))return;
   const r=await api('users');
-  const existing=new Set(data.participants.map(p=>p.uid));
+  const existing=new Set([...data.participants,...(data.removed_participants||[])].map(p=>p.uid));
   const available=r.users.filter(u=>!existing.has(u.id));
   const box=el('div',undefined,'participant-picker');
-  if(!available.length){add(box,el('p','All active Jellyfin users are already participating.','muted'));add(host,box);return;}
+  if(!available.length){add(box,el('p','No additional users available. Restore previously removed users from the participation panel.','muted'));add(host,box);return;}
   const select=el('select');select.setAttribute('aria-label','Jellyfin user to add');
   for(const u of available){const o=el('option',u.name+(u.admin?' · Admin':''));o.value=u.id;add(select,o);}
   const status=el('p','','muted');status.setAttribute('role','status');
@@ -73,7 +73,25 @@ if(!c.closed){
   add(controls,add(el('div',undefined,'row'),btn('Add participant',()=>action(()=>participantPicker(controls)),'primary'),btn('Show all voting links',()=>action(()=>openAllLinks()))));
   add(users,controls);
 }
-for(const p of ps){const bar=el('progress');bar.max=Math.max(1,p.total);bar.value=p.voted;const l=el('div',undefined,'list-item');add(l,add(el('div',undefined,'row between'),el('strong',p.name+(p.admin?' · Admin':'')),el('span',p.submitted?'Submitted':`${p.voted} / ${p.total}`,'badge '+(p.submitted?'good':'warn'))),bar);if(p.suspended)add(l,el('p',p.suspended==='pending'?'Suspension status uncertain: verify in Jellyfin manually.':'Suspension recorded by Keeporr.','notice'),btn('Reconcile manually',()=>action(async()=>{if(await confirmAction('Have you verified and re-enabled this account in Jellyfin?')){await api('reconcile',{uid:p.uid});await load();}})));if(!c.closed)add(l,btn('Create / replace personal link',()=>action(async()=>{if(!await confirmAction('Replace this user’s previous link? Saved votes remain.'))return;const r=await api('link',{uid:p.uid});await openAllLinks();})));add(users,l);}add(app,users);
+for(const p of ps){const bar=el('progress');bar.max=Math.max(1,p.total);bar.value=p.voted;const l=el('div',undefined,'list-item');add(l,add(el('div',undefined,'row between'),el('strong',p.name+(p.admin?' · Admin':'')),el('span',p.submitted?'Submitted':`${p.voted} / ${p.total}`,'badge '+(p.submitted?'good':'warn'))),bar);if(p.suspended)add(l,el('p',p.suspended==='pending'?'Suspension status uncertain: verify in Jellyfin manually.':'Suspension recorded by Keeporr.','notice'),btn('Reconcile manually',()=>action(async()=>{if(await confirmAction('Have you verified and re-enabled this account in Jellyfin?')){await api('reconcile',{uid:p.uid});await load();}})));if(!c.closed)add(l,btn('Create / replace personal link',()=>action(async()=>{if(!await confirmAction('Replace this user’s previous link? Saved votes remain.'))return;const r=await api('link',{uid:p.uid});await openAllLinks();})));if(!c.closed&&ps.length>1)add(l,btn('Remove participant',()=>action(async()=>{
+  if(!await confirmAction('Remove '+p.name+' from this campaign? Their voting link will stop working, their votes will be excluded from results, and deletion recommendations may change. Their Jellyfin account and saved votes will not be deleted.','Remove participant','Remove participant?'))return;
+  await api('participants/remove',{uid:p.uid});await load();
+}),'danger'));add(users,l);}
+if(!c.closed&&ps.length===1)add(users,el('p','Keep at least one participant, or close the campaign.','muted'));
+const removed=data.removed_participants||[];
+if(removed.length){
+  const archive=el('details');add(archive,el('summary','Removed participants ('+removed.length+')'),el('p','Excluded from progress, recommendations and exports. Review their preferences separately before deleting media. Restoring a participant restores their original votes and submission status, and issues a new link.','notice'));
+  for(const p of removed){
+    const l=el('div',undefined,'list-item');add(l,el('strong',p.name),el('p',p.voted+' / '+p.total+' saved votes'+(p.submitted?' · Previously submitted':''),'muted'));
+    if(!c.closed)add(l,btn('Restore participant',()=>action(async()=>{
+      if(!await confirmAction('Restore '+p.name+' and their saved votes to the campaign? Their old link remains invalid.','Restore participant','Restore participant?'))return;
+      await api('participants/restore',{uid:p.uid});await load();await openAllLinks();
+    })));
+    add(archive,l);
+  }
+  add(users,archive);
+}
+add(app,users);
 const tablePanel=panel(el('h2','Series decisions'));const select=el('select');for(const f of ['All','Candidate','Keep','Pending','Review']){const o=el('option',f);o.value=f;select.append(o);}select.value=filter;const input=el('input');input.placeholder='Search series';input.value=search;const target=el('div',undefined,'table-wrap');function draw(){target.replaceChildren();const table=el('table'),head=el('tr');for(const name of ['Series','Storage','Delete','Keep','Pending','Decision'])add(head,el('th',name));add(table,add(el('thead'),head));const body=el('tbody');for(const s of ss.filter(s=>(filter==='All'||s.decision===filter)&&s.title.toLowerCase().includes(search.toLowerCase()))){const info=el('td');add(info,el('strong',s.title+(s.year?' ('+s.year+')':'')));const d=el('details');add(d,el('summary','Individual votes'));for(const v of s.votes)add(d,el('div',`${v.name}: ${v.vote?v.vote.replaceAll('_',' '):'No vote'}${!v.submitted?' (draft)':''} · ${v.watched}/${v.total} episodes`,'small'));add(info,d);add(body,add(el('tr'),info,el('td',fmt(s.size)),el('td',s.delete),el('td',s.keep),el('td',s.pending),add(el('td'),el('span',s.decision,'badge '+(s.decision==='Candidate'?'good':s.decision==='Pending'?'warn':'')))));}add(table,body);add(target,table);}select.onchange=()=>{filter=select.value;draw();};input.oninput=()=>{search=input.value;draw();};const exportLink=el('a','Export CSV','button');exportLink.href='/api/admin/export';add(tablePanel,add(el('div',undefined,'row'),select,input,exportLink),target);draw();add(app,tablePanel);
 const settings=panel(el('h2','Access enforcement'),el('p',data.enforcement_available?'Suspension is available. It runs after the deadline, checks account policy, and never suspends administrators.':'Suspension disabled in server configuration. You can run the review without changing accounts.','muted'));if(!c.closed&&data.enforcement_available)add(settings,btn(c.enforce?'Turn off enforcement and restore accounts':'Enable automatic suspension',()=>action(async()=>{if(!await confirmAction(c.enforce?'Turn off enforcement and attempt to restore all accounts suspended by this campaign?':'This will disable incomplete non-admin Jellyfin accounts after the deadline. Test on a disposable account first. Enable?'))return;await api('enforce',{enabled:!c.enforce});await load();}),c.enforce?'':'danger'));if(!c.closed)add(settings,btn('Close campaign',()=>action(async()=>{if(!await confirmAction('Close voting, invalidate every voting link and attempt to restore accounts suspended by this campaign?','Close campaign','Close this review?'))return;await api('close',{});await load();}),'danger'));add(app,settings);const logs=panel(el('h2','Recent audit events'));for(const l of data.audit)add(logs,el('p',`${date(l.at)} · ${l.action}${l.uid?' · '+l.uid:''}${l.detail?' · '+l.detail:''}`,'small muted'));add(app,logs);}
 const refresh=document.querySelector('#refresh'),logout=document.querySelector('#logout');

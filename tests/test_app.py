@@ -159,3 +159,53 @@ def test_admin_sessions(monkeypatch):
         with app.SESSION_LOCK: app.SESSIONS[app.digest(token)]=0
         assert c.get('/api/admin/dashboard').status_code==401
     app.RATE_BUCKETS.clear()
+
+def test_remove_and_restore_participant(monkeypatch):
+    app.RATE_BUCKETS.clear()
+    with TestClient(app.app) as c:
+        login(c)
+        users=c.get('/api/admin/users').json()['users']
+        payload={'title':'Removal test','deadline':(datetime.now(timezone.utc)+timedelta(days=1)).isoformat(),'user_ids':[u['id'] for u in users[:2]]}
+        r=c.post('/api/admin/campaign',headers=H,json=payload); assert r.status_code==200,r.text
+        first,second=r.json()['links']
+        h1={**H,'Authorization':'Bearer '+first['token']}; h2={**H,'Authorization':'Bearer '+second['token']}
+        for link,h,v in [(first,h1,'watching'),(second,h2,'finished_delete')]:
+            for s in c.get('/api/vote',headers=h).json()['shows']:
+                assert c.post('/api/vote',headers=h,json={'sid':s['sid'],'vote':v}).status_code==200
+            assert c.post('/api/vote/submit',headers=h,json={}).status_code==200
+        d=c.get('/api/admin/dashboard').json()
+        assert all(s['decision']=='Keep' for s in d['shows'])
+        endpoint='/api/admin/participants/remove'; body={'uid':first['id']}
+        assert c.post(endpoint,json=body).status_code==403
+        assert c.post(endpoint,headers={**H,'CF-Ray':'test'},json=body).status_code==403
+        with app.db() as db:
+            db.execute("UPDATE participants SET suspended='pending' WHERE campaign=? AND uid=?",(r.json()['id'],first['id']))
+        assert c.post(endpoint,headers=H,json=body).status_code==409
+        with app.db() as db:
+            db.execute("UPDATE participants SET suspended='' WHERE campaign=? AND uid=?",(r.json()['id'],first['id']))
+        assert c.post(endpoint,headers=H,json=body).status_code==200
+        assert c.get('/api/vote',headers=h1).status_code==401
+        assert c.get('/api/poster/s0',headers=h1).status_code==401
+        assert c.post('/api/vote/submit',headers=h1,json={}).status_code==401
+        assert c.get('/api/vote',headers=h2).json()['submitted']
+        assert c.get('/api/admin/links').json()['links']==[second]
+        assert c.post('/api/admin/link',headers=H,json=body).status_code==404
+        assert c.post('/api/admin/revoke',headers=H,json=body).status_code==404
+        assert c.post('/api/admin/participants',headers=H,json=body).status_code==409
+        d=c.get('/api/admin/dashboard').json()
+        assert len(d['participants'])==1 and d['removed_participants'][0]['uid']==first['id']
+        assert all(s['decision']=='Candidate' and len(s['votes'])==1 for s in d['shows'])
+        assert first['name'] not in c.get('/api/admin/export').text
+        assert c.post(endpoint,headers=H,json={'uid':second['id']}).status_code==409
+        restored=c.post('/api/admin/participants/restore',headers=H,json=body)
+        assert restored.status_code==200,restored.text
+        token=restored.json()['link']['token']; assert token!=first['token']
+        assert c.get('/api/vote',headers=h1).status_code==401
+        ballot=c.get('/api/vote',headers={'Authorization':'Bearer '+token}).json()
+        assert ballot['submitted'] and all(s['vote']=='watching' for s in ballot['shows'])
+        d=c.get('/api/admin/dashboard').json()
+        assert len(d['participants'])==2 and not d['removed_participants']
+        assert all(s['decision']=='Keep' for s in d['shows'])
+        assert c.post('/api/admin/close',headers=H,json={}).status_code==200
+        assert c.post(endpoint,headers=H,json=body).status_code==409
+    app.RATE_BUCKETS.clear()

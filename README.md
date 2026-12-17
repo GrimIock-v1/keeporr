@@ -1,4 +1,4 @@
-# Keeporr v1.5
+# Keeporr v1.6
 
 A one-time Jellyfin library review for a self-hosted server. Users receive personal links, vote on each TV series, and submit a mandatory review. The administrator sees decisions, storage estimates and participation. **Keeporr never deletes, modifies, or unmonitors media.**
 
@@ -130,3 +130,7 @@ docker compose stop
 Source: Python/FastAPI + SQLite, vanilla HTML/CSS/JS, one Docker container. `tests/test_app.py` covers demo campaign flow, authorization, vote persistence, bulk restrictions, link rotation, protection decisions, mocked Sonarr ID matching, and mocked policy changes. Run with `python -m pytest -q tests` after installing dependencies plus pytest and httpx in a local Python environment. No live server or Docker daemon was available during development.
 
 API references: https://api.jellyfin.org/ and https://sonarr.tv/docs/api/.
+
+### Removing and restoring participants
+
+In Participation, select **Remove participant** to exclude someone from the open campaign without deleting their Jellyfin account, media, saved votes or submission status. Their old link is invalidated immediately, and their votes no longer count toward progress, deletion recommendations or CSV exports. Restore them from **Removed participants** to recover their original ballot and issue a new link. Other participants and their links remain unchanged. Keep at least one participant in the campaign; suspended accounts must first be restored and reconciled in Jellyfin. Removed users are exempt from campaign suspension. Before deleting any media, independently check the preferences of removed or otherwise excluded users. The database migration adds a default-active column without altering existing votes or links.
