@@ -151,3 +151,18 @@ input:focus-visible,select:focus-visible,summary:focus-visible,h2:focus-visible{
 .participant-picker select{flex:1;min-width:120px}
 .brand-icon{width:40px;height:40px;display:block;flex-shrink:0}
 @media(max-width:520px){.stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.stats .panel{padding:12px}.stats .metric{font-size:22px}}
+
+/* In-app login and confirmation, matching the existing monochrome theme. */
+[hidden]{display:none!important}
+.login-form{max-width:460px;margin:clamp(24px,9vh,100px) auto;padding:28px;display:grid;gap:14px}
+.login-form h1,.login-form p{margin:0}
+.login-form label{display:grid;gap:6px}
+.login-form input{width:100%}
+.login-form .primary{width:100%;margin-top:5px}
+.confirm-dialog{color:var(--text);background:var(--panel);border:1px solid var(--line);padding:24px;width:min(440px,calc(100% - 32px));max-height:calc(100% - 32px);overflow:auto;clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,var(--cut) 100%,0 calc(100% - var(--cut)))}
+.confirm-dialog::backdrop{background:rgba(0,0,0,.72)}
+.confirm-dialog h2{margin-bottom:10px}
+.confirm-dialog p{color:var(--muted)}
+.dialog-actions{justify-content:flex-end;margin-top:22px}
+.dialog-actions button{min-height:44px}
+@media(max-width:480px){.login-form{padding:20px}.dialog-actions button{flex:1}}

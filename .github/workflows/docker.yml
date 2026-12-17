@@ -30,6 +30,7 @@ jobs:
         run: |
           node --check static/admin.js
           node --check static/vote.js
+          node --check static/dialog.js
       - name: Build image
         shell: bash
         run: |
@@ -41,7 +42,7 @@ jobs:
           docker run -d --name keeporr-ci -p 127.0.0.1:18098:8098 -e DEMO_MODE=true -e ADMIN_PASSWORD=ci-only-long-password "$IMAGE:latest"
           trap 'docker logs keeporr-ci; docker rm -f keeporr-ci' EXIT
           for i in $(seq 1 30); do
-            if curl -fsS -u admin:ci-only-long-password http://127.0.0.1:18098/admin >/dev/null; then exit 0; fi
+            if curl -fsS -c /tmp/keeporr-ci-cookie -H 'X-Keeporr: 1' -H 'Content-Type: application/json' -d '{"username":"admin","password":"ci-only-long-password"}' http://127.0.0.1:18098/api/admin/login >/dev/null && curl -fsS -b /tmp/keeporr-ci-cookie http://127.0.0.1:18098/api/admin/dashboard >/dev/null; then exit 0; fi
             sleep 1
           done
           exit 1

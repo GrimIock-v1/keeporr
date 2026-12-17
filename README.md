@@ -1,4 +1,4 @@
-# Keeporr v1.4
+# Keeporr v1.5
 
 A one-time Jellyfin library review for a self-hosted server. Users receive personal links, vote on each TV series, and submit a mandatory review. The administrator sees decisions, storage estimates and participation. **Keeporr never deletes, modifies, or unmonitors media.**
 
@@ -42,7 +42,7 @@ Open **Docker > Add Container > Template > Keeporr**. Set the admin password, le
    docker compose logs --tail=50
    ```
 
-4. Browse to `http://YOUR-UNRAID-IP:8098/admin` on your trusted local network. Browser login: username `admin`, password from `.env`.
+4. Browse to `http://YOUR-UNRAID-IP:8098/admin` on your trusted local network. In-app login: username `admin`, password from `.env`. Sessions use an HttpOnly, SameSite=Strict cookie scoped to `/api/admin`, expire after eight hours, and are invalidated by sign-out or a container restart. The cookie is Secure on HTTPS. Plain HTTP on a trusted LAN does not encrypt credentials or sessions; use local HTTPS if the network is not trusted. HTTP Basic authentication is no longer supported.
 5. Create a demo campaign, copy a personal link, open it in a private browser tab, vote, submit, then refresh the admin dashboard. Demo accounts and shows are synthetic. No live API calls or account writes occur.
 
 ## Connect to your real library
@@ -84,7 +84,7 @@ Create a campaign. All enabled Jellyfin accounts are selected by default, includ
 
 ## Remote access
 
-For remote users, put Keeporr behind your HTTPS reverse proxy (e.g. Nginx Proxy Manager) on a dedicated subdomain. Point it to the Unraid IP and port 8098. Do not expose raw port 8098 directly to the internet. Restrict `/admin` and `/api/admin/` to your LAN/VPN or an admin IP allowlist at the proxy; the separate admin Basic authentication is not a replacement for HTTPS or network restrictions. Allow `/vote`, `/api/vote`, `/api/vote/*`, `/api/poster/*`, and `/assets/*` for voting. Do not add URL query logging or request-header logging. Use HTTPS on untrusted networks.
+For remote users, put Keeporr behind your HTTPS reverse proxy (e.g. Nginx Proxy Manager) on a dedicated subdomain. Point it to the Unraid IP and port 8098. Do not expose raw port 8098 directly to the internet. Restrict `/admin` and `/api/admin/` to your LAN/VPN or an admin IP allowlist at the proxy; the separate admin session authentication is not a replacement for HTTPS or network restrictions. Allow `/vote`, `/api/vote`, `/api/vote/*`, `/api/poster/*`, and `/assets/*` for voting. Do not add URL query logging or request-header logging. Use HTTPS on untrusted networks.
 
 A link looks like `https://your-host/vote#<secret>`. Send it privately to its intended recipient. The token is a bearer credential, not verified identity: anyone possessing the link can vote on that user's behalf. New links are derived from a random per-user nonce and a server secret in the protected SQLite database; hashes are retained for validation. Admins can redisplay all links at any time. Links issued before v1.3 remain valid but cannot be recovered; explicitly replace an old link if needed. Reissuing a link invalidates the old one and preserves votes. Protect database backups as credentials. The fragment is removed from the address bar on load and stored for the tab session. Links stay valid for the campaign, including after the deadline, so suspended users can finish. Closing the campaign invalidates all voting links, including read and poster access. Links remain valid after the voting deadline until the campaign closes so suspended users can complete it. Admins may revoke one link and reissue it without losing votes; revocation is blocked when an account still needs restoration or active enforcement applies. Do not share links publicly.
 

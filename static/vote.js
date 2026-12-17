@@ -125,7 +125,8 @@ function refreshBulk(){
     if(busy||pending.size)return;
     const ids=boxes.filter(b=>b.checked).map(b=>b.value);
     if(!ids.length){error(Error('Select at least one show'));err.scrollIntoView({block:'center'});return;}
-    if(!confirm('Mark '+ids.length+' shows as OK to delete?'))return;
+    if(!await confirmAction('Mark '+ids.length+' shows as OK to delete?','Mark selected','Confirm bulk vote'))return;
+     if(busy||pending.size)return;
     busy=true;err.hidden=true;for(const s of data.shows)updateCard(s);syncControls();
     try{await api('/api/vote/bulk',{sids:ids});const set=new Set(ids);for(const s of data.shows)if(set.has(s.sid))s.vote='uninterested';}
     catch(e){error(e);err.scrollIntoView({block:'center'});}
@@ -136,7 +137,9 @@ function refreshBulk(){
 async function submitReview(){
   if(busy||pending.size)return;
   if(unanswered().length){setFilter(true,true);return;}
-  if(!confirm('Submit your final review?'))return;
+  if(!await confirmAction('Your answers will be locked after submission. Ready to finish?','Submit review','Submit your review'))return;
+  if(busy||pending.size)return;
+  if(unanswered().length){setFilter(true,true);return;}
   busy=true;err.hidden=true;for(const s of data.shows)updateCard(s);syncControls();
   try{
     const result=await api('/api/vote/submit',{});data=await api('/api/vote');

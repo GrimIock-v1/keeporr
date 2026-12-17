@@ -7,7 +7,6 @@ import ipaddress, logging
 import requests
 from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import FileResponse, Response, JSONResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, Field
 
 ROOT=Path(__file__).parent
@@ -23,6 +22,11 @@ RATE_LOCK=threading.Lock()
 RATE_BUCKETS={}
 RATE_WINDOW=-1
 POSTER_SLOTS=threading.BoundedSemaphore(8)
+SESSION_COOKIE='keeporr_admin'
+SESSION_TTL=8*60*60
+SESSION_LIMIT=256
+SESSION_LOCK=threading.Lock()
+SESSIONS={}
 OPTIONS={'finished_delete': 'Finished, OK to delete','finished_keep':'Finished, keep it','recommend':'Recommend others watch it','watching':"I'm still watching",'planned':'I want to watch it','terrible':"It's terrible, delete it",'uninterested':'Not interested, OK to delete'}
 DELETE={'finished_delete','terrible','uninterested'}
 
@@ -247,12 +251,38 @@ def snapshot(selected):
         if s[6] is not None and counts[s[6]]>1: library[sid]=(*s[:4],None,s[5],None)
     return library,ballots
 
-basic=HTTPBasic(auto_error=False)
-def admin(req:Request,credentials:HTTPBasicCredentials=Depends(basic)):
+def admin_config(req):
     if not admin_origin_allowed(req): raise HTTPException(403,'Admin access is restricted to the local network')
     if len(PASSWORD)<16 or PASSWORD=='replace-with-a-long-random-password': raise HTTPException(503,'Set ADMIN_PASSWORD to at least 16 characters and restart')
-    if not credentials or not (hmac.compare_digest(credentials.username.encode(),b'admin') and hmac.compare_digest(credentials.password.encode(),PASSWORD.encode())):
-        raise HTTPException(401,'Admin authentication required',headers={'WWW-Authenticate':'Basic realm="Keeporr"'})
+
+def session_key(req):
+    token=req.cookies.get(SESSION_COOKIE,'')
+    return digest(token) if re.fullmatch(r'[A-Za-z0-9_-]{43}',token) else None
+
+def session_valid(req):
+    key=session_key(req)
+    with SESSION_LOCK:
+        expiry=SESSIONS.get(key,0)
+        if expiry<=time.monotonic():
+            SESSIONS.pop(key,None)
+            return False
+        return True
+
+def admin(req:Request):
+    admin_config(req)
+    if not session_valid(req): raise HTTPException(401,'Sign in to Keeporr')
+
+def new_session(req):
+    token=secrets.token_urlsafe(32)
+    with SESSION_LOCK:
+        cutoff=time.monotonic()
+        for key,expiry in list(SESSIONS.items()):
+            if expiry<=cutoff: SESSIONS.pop(key,None)
+        SESSIONS.pop(session_key(req),None)
+        if len(SESSIONS)>=SESSION_LIMIT: raise HTTPException(503,'Too many active sessions. Try again later.')
+        SESSIONS[digest(token)]=cutoff+SESSION_TTL
+    return token
+
 def mutation(req:Request):
     # Custom header prevents cross-site HTML form submissions; CORS is not enabled.
     if req.headers.get('x-keeporr')!='1': raise HTTPException(403,'Missing request header')
@@ -333,11 +363,41 @@ def health(): return {'ok':True}
 def home(): return FileResponse(ROOT/'static'/'vote.html')
 @app.get('/vote')
 def vote_page(): return FileResponse(ROOT/'static'/'vote.html')
-@app.get('/admin',dependencies=[Depends(admin)])
-def admin_page(): return FileResponse(ROOT/'static'/'admin.html')
+@app.get('/admin')
+def admin_page(req:Request):
+    admin_config(req)
+    return FileResponse(ROOT/'static'/'admin.html')
+
+class LoginInput(BaseModel):
+    username:str=Field(max_length=128)
+    password:str=Field(max_length=4096)
+
+@app.get('/api/admin/session')
+def admin_session(req:Request):
+    admin_config(req)
+    return {'authenticated':session_valid(req)}
+
+@app.post('/api/admin/login',dependencies=[Depends(mutation)])
+def admin_login(body:LoginInput,req:Request):
+    admin_config(req)
+    user_ok=hmac.compare_digest(body.username.encode(),b'admin')
+    pass_ok=hmac.compare_digest(body.password.encode(),PASSWORD.encode())
+    if not (user_ok and pass_ok): raise HTTPException(401,'Incorrect username or password')
+    token=new_session(req)
+    res=JSONResponse({'authenticated':True})
+    res.set_cookie(SESSION_COOKIE,token,max_age=SESSION_TTL,httponly=True,samesite='strict',secure=req.url.scheme=='https',path='/api/admin')
+    return res
+
+@app.post('/api/admin/logout',dependencies=[Depends(mutation)])
+def admin_logout(req:Request):
+    admin_config(req)
+    with SESSION_LOCK: SESSIONS.pop(session_key(req),None)
+    res=JSONResponse({'authenticated':False})
+    res.delete_cookie(SESSION_COOKIE,path='/api/admin',httponly=True,samesite='strict',secure=req.url.scheme=='https')
+    return res
 @app.get('/assets/{name}')
 def asset(name:str):
-    if name not in {'style.css','admin.js','vote.js','icon.svg','icon.png'}: raise HTTPException(404)
+    if name not in {'style.css','admin.js','vote.js','dialog.js','icon.svg','icon.png'}: raise HTTPException(404)
     return FileResponse(ROOT/'static'/name)
 @app.get('/api/admin/users',dependencies=[Depends(admin)])
 def get_users():
